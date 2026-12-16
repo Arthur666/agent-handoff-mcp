@@ -1,9 +1,15 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { readOptionalAsset } from "./assets.js";
 import type { AppConfig } from "./config.js";
 import { createMcpServer, type McpProfile } from "./mcp-server.js";
 import { timingSafeStringEqual, verifyBearerToken } from "./security.js";
 import type { TaskStore } from "./store.js";
+
+const STATIC_ICON_ASSETS = [
+  { route: "/favicon.ico", contentType: "image/x-icon", buffer: readOptionalAsset("assets/favicon.ico", "[http]") },
+  { route: "/icon.png", contentType: "image/png", buffer: readOptionalAsset("assets/icon.png", "[http]") }
+] as const;
 
 export interface AppDependencies {
   config: AppConfig;
@@ -88,6 +94,19 @@ export function createApp(deps: AppDependencies) {
       tasksCount: store.count()
     });
   });
+
+  // 静态图标路由（供浏览器与远程 MCP 客户端直接拉取 favicon / icon）
+  for (const asset of STATIC_ICON_ASSETS) {
+    app.get(asset.route, (_req, res) => {
+      if (!asset.buffer) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader("Content-Type", asset.contentType);
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.status(200).send(asset.buffer);
+    });
+  }
 
   const handleMcpPost = (profile: McpProfile) => async (req: Request, res: Response) => {
     // 兼容部分远程 MCP 客户端仅发送 Accept: application/json、*/* 或缺省 Accept，避免 SDK 误返 406

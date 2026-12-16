@@ -387,4 +387,49 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     );
     expect(reviewed.json.result.content[0].text).toContain("status=done");
   });
+
+  it("returns embedded serverInfo.icons on MCP initialize and serves /favicon.ico and /icon.png", async () => {
+    const initPayload = {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" }
+      }
+    };
+
+    const expectedPng = await fs.readFile(path.resolve(process.cwd(), "assets/icon.png"));
+    const expectedIco = await fs.readFile(path.resolve(process.cwd(), "assets/favicon.ico"));
+
+    const geminiInit = await rpcCall(`${baseUrl}/mcp/gemini/${geminiSecret}`, initPayload);
+    expect(geminiInit.status).toBe(200);
+    expect(geminiInit.json.result.serverInfo.icons).toEqual([
+      {
+        src: `data:image/png;base64,${expectedPng.toString("base64")}`,
+        mimeType: "image/png",
+        sizes: ["128x128"]
+      }
+    ]);
+
+    const devInit = await rpcCall(`${baseUrl}/mcp/dev`, initPayload, {
+      Authorization: `Bearer ${devToken}`
+    });
+    expect(devInit.status).toBe(200);
+    expect(devInit.json.result.serverInfo.icons).toHaveLength(1);
+    expect(devInit.json.result.serverInfo.icons[0].mimeType).toBe("image/png");
+
+    const icoRes = await fetch(`${baseUrl}/favicon.ico`);
+    expect(icoRes.status).toBe(200);
+    expect(icoRes.headers.get("content-type")).toContain("image/x-icon");
+    expect(icoRes.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(Buffer.from(await icoRes.arrayBuffer()).equals(expectedIco)).toBe(true);
+
+    const pngRes = await fetch(`${baseUrl}/icon.png`);
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("content-type")).toContain("image/png");
+    expect(pngRes.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(Buffer.from(await pngRes.arrayBuffer()).equals(expectedPng)).toBe(true);
+  });
 });

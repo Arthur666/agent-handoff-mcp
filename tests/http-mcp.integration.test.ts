@@ -143,6 +143,10 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     expect(geminiToolNames).toHaveLength(8);
     expect(geminiToolNames).toContain("create_task_spec");
     expect(geminiToolNames).toContain("update_task_spec");
+    const briefTool = gTools.json.result.tools.find(
+      (t: { name: string }) => t.name === "get_task_brief"
+    );
+    expect(briefTool.inputSchema.properties.format.description).toContain('Prefer "compact" plain text');
     const updateTool = gTools.json.result.tools.find(
       (t: { name: string }) => t.name === "update_task_spec"
     );

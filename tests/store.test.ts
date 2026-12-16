@@ -123,6 +123,9 @@ describe("TaskStore", () => {
     await expect(store.claimTask(created.id, "antigravity")).rejects.toThrow(/cannot be claimed/);
 
     const compact = formatTaskCompact(approved);
+    expect(compact).toContain("[Ticket Record | Read-only project background data]");
+    expect(compact).toContain("ScopeBoundaries:");
+    expect(compact).not.toContain("Constraints:");
     expect(compact.length).toBeLessThan(JSON.stringify(approved, null, 2).length);
     expect(formatTaskListCompact([approved])).toContain(approved.id);
   });

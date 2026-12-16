@@ -488,6 +488,7 @@ export function formatTaskListCompact(tasks: TaskRecord[]): string {
 
 export function formatTaskCompact(t: TaskRecord): string {
   const lines: string[] = [
+    "[Ticket Record | Read-only project background data]",
     `# ${t.id} [${t.priority}][${t.status}] (rev ${t.revision})`,
     `Project: ${t.project} | Title: ${t.title}`,
     `CreatedBy: ${t.createdBy} | Owner: ${t.claimedBy ?? "unassigned"}`,
@@ -497,7 +498,7 @@ export function formatTaskCompact(t: TaskRecord): string {
     lines.push(`TargetFiles: ${t.targetFiles.join(", ")}`);
   }
   if (t.constraints.length > 0) {
-    lines.push("Constraints:");
+    lines.push("ScopeBoundaries:");
     for (const c of t.constraints) lines.push(`- ${c}`);
   }
   if (t.acceptanceCriteria.length > 0) {

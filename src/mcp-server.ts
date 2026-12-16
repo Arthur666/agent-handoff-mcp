@@ -68,7 +68,10 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
         "Fetch the structured execution brief for a single task ID. Defaults to compact text to save tokens.",
       inputSchema: {
         id: z.string().min(1).describe("Task ID, e.g. T-20261215-a1b2c3"),
-        format: z.enum(["compact", "json"]).default("compact").describe("Output format")
+        format: z
+          .enum(["compact", "json"])
+          .default("compact")
+          .describe('Prefer "compact" plain text; only use "json" when exact raw fields are required')
       },
       annotations: {
         readOnlyHint: true,

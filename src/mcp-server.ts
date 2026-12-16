@@ -1,7 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Icon } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { readOptionalAsset } from "./assets.js";
 import {
   formatTaskCompact,
   formatTaskListCompact,
@@ -12,31 +11,19 @@ import {
 
 export type McpProfile = "gemini" | "dev";
 
-const MAX_EMBEDDED_ICON_BYTES = 64 * 1024;
+const DEFAULT_MCP_ICON_URL = "https://arthur-ai.duckdns.org/icon.png";
 
-export function loadServerIcons(): Icon[] | undefined {
-  const iconBuffer = readOptionalAsset("assets/icon.png", "[mcp]");
-  if (!iconBuffer) {
-    return undefined;
-  }
-
-  if (iconBuffer.byteLength > MAX_EMBEDDED_ICON_BYTES) {
-    console.warn(
-      `[mcp] Skipping embedded server icon (${iconBuffer.byteLength} bytes > ${MAX_EMBEDDED_ICON_BYTES} bytes limit).`
-    );
-    return undefined;
-  }
-
+export function getServerIcons(env: NodeJS.ProcessEnv = process.env): Icon[] {
+  const configuredUrl = env.MCP_ICON_URL?.trim();
+  const iconUrl = configuredUrl && configuredUrl.length > 0 ? configuredUrl : DEFAULT_MCP_ICON_URL;
   return [
     {
-      src: `data:image/png;base64,${iconBuffer.toString("base64")}`,
+      src: iconUrl,
       mimeType: "image/png",
       sizes: ["128x128"]
     }
   ];
 }
-
-const SERVER_ICONS = loadServerIcons();
 
 function okText(text: string) {
   return { content: [{ type: "text" as const, text }] };
@@ -51,7 +38,7 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
   const server = new McpServer({
     name: profile === "dev" ? "agent-handoff-dev" : "agent-handoff-gemini",
     version: "1.1.0",
-    ...(SERVER_ICONS ? { icons: SERVER_ICONS } : {})
+    icons: getServerIcons()
   });
 
   // ===== 1~5: 双端共享的 5 个核心协作工具（Antigravity / Codex 仅见此精简集合） =====

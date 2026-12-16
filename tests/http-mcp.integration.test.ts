@@ -388,7 +388,7 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     expect(reviewed.json.result.content[0].text).toContain("status=done");
   });
 
-  it("returns embedded serverInfo.icons on MCP initialize and serves /favicon.ico and /icon.png", async () => {
+  it("returns HTTPS serverInfo.icons on MCP initialize and serves /favicon.ico and /icon.png with CORP header", async () => {
     const initPayload = {
       jsonrpc: "2.0",
       id: 99,
@@ -407,29 +407,47 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     expect(geminiInit.status).toBe(200);
     expect(geminiInit.json.result.serverInfo.icons).toEqual([
       {
-        src: `data:image/png;base64,${expectedPng.toString("base64")}`,
+        src: "https://arthur-ai.duckdns.org/icon.png",
         mimeType: "image/png",
         sizes: ["128x128"]
       }
     ]);
+    expect(geminiInit.json.result.serverInfo.icons[0].src.startsWith("data:")).toBe(false);
 
-    const devInit = await rpcCall(`${baseUrl}/mcp/dev`, initPayload, {
-      Authorization: `Bearer ${devToken}`
-    });
-    expect(devInit.status).toBe(200);
-    expect(devInit.json.result.serverInfo.icons).toHaveLength(1);
-    expect(devInit.json.result.serverInfo.icons[0].mimeType).toBe("image/png");
+    const prevIconUrl = process.env.MCP_ICON_URL;
+    process.env.MCP_ICON_URL = "https://custom.example.com/custom-icon.png";
+    try {
+      const devInit = await rpcCall(`${baseUrl}/mcp/dev`, initPayload, {
+        Authorization: `Bearer ${devToken}`
+      });
+      expect(devInit.status).toBe(200);
+      expect(devInit.json.result.serverInfo.icons).toEqual([
+        {
+          src: "https://custom.example.com/custom-icon.png",
+          mimeType: "image/png",
+          sizes: ["128x128"]
+        }
+      ]);
+    } finally {
+      if (prevIconUrl === undefined) {
+        delete process.env.MCP_ICON_URL;
+      } else {
+        process.env.MCP_ICON_URL = prevIconUrl;
+      }
+    }
 
     const icoRes = await fetch(`${baseUrl}/favicon.ico`);
     expect(icoRes.status).toBe(200);
     expect(icoRes.headers.get("content-type")).toContain("image/x-icon");
     expect(icoRes.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(icoRes.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
     expect(Buffer.from(await icoRes.arrayBuffer()).equals(expectedIco)).toBe(true);
 
     const pngRes = await fetch(`${baseUrl}/icon.png`);
     expect(pngRes.status).toBe(200);
     expect(pngRes.headers.get("content-type")).toContain("image/png");
     expect(pngRes.headers.get("cache-control")).toBe("public, max-age=86400");
+    expect(pngRes.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
     expect(Buffer.from(await pngRes.arrayBuffer()).equals(expectedPng)).toBe(true);
   });
 });

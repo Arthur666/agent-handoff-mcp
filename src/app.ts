@@ -104,6 +104,7 @@ export function createApp(deps: AppDependencies) {
       }
       res.setHeader("Content-Type", asset.contentType);
       res.setHeader("Cache-Control", "public, max-age=86400");
+      res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
       res.status(200).send(asset.buffer);
     });
   }

@@ -131,7 +131,7 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
   });
 
-  it("isolates tool schemas (7 for Gemini vs 4 for Dev) and completes cross-agent handoff", async () => {
+  it("isolates tool schemas (8 for Gemini vs 5 for Dev) and completes cross-agent handoff", async () => {
     const devHeaders = { Authorization: `Bearer ${devToken}` };
 
     const gTools = await rpcCall(
@@ -140,7 +140,18 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     );
     expect(gTools.status).toBe(200);
     const geminiToolNames = gTools.json.result.tools.map((t: { name: string }) => t.name);
-    expect(geminiToolNames).toHaveLength(7);
+    expect(geminiToolNames).toHaveLength(8);
+    expect(geminiToolNames).toContain("create_task_spec");
+    expect(geminiToolNames).toContain("update_task_spec");
+    const updateTool = gTools.json.result.tools.find(
+      (t: { name: string }) => t.name === "update_task_spec"
+    );
+    expect(updateTool.annotations).toEqual({
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false
+    });
     const deleteTool = gTools.json.result.tools.find(
       (t: { name: string }) => t.name === "cancel_or_delete_task"
     );
@@ -157,7 +168,8 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
       "list_tasks",
       "get_task_brief",
       "claim_task",
-      "submit_task_result"
+      "submit_task_result",
+      "create_task_spec"
     ]);
 
     const created = await rpcCall(
@@ -178,6 +190,8 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     );
     expect(created.status).toBe(200);
     const createdText: string = created.json.result.content[0].text;
+    expect(createdText).toContain("(ready)");
+    expect(createdText).toContain("CreatedBy: gemini-web");
     const match = /T-\d{8}-[a-f0-9]{6}/.exec(createdText);
     expect(match).not.toBeNull();
     const taskId = match![0];
@@ -229,5 +243,144 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
       }
     );
     expect(review.json.result.content[0].text).toContain("status=done");
+  });
+
+  it("completes Option 2 draft handoff loop (dev draft -> gemini update ready -> dev execute -> gemini approve)", async () => {
+    const devHeaders = { Authorization: `Bearer ${devToken}` };
+
+    // 1. /mcp/dev 调用 create_task_spec 创建草稿单（默认 draft / dev-agent）
+    const createdDraft = await rpcCall(
+      `${baseUrl}/mcp/dev`,
+      {
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "create_task_spec",
+          arguments: {
+            project: "agent-handoff-mcp",
+            title: "Design async draft workflow",
+            objective: "Compare designs for draft-to-ready handoff.",
+            targetFiles: ["src/store.ts", "src/mcp-server.ts"],
+            contextNotes: "Current dev profile has 4 tools; need draft collaboration."
+          }
+        }
+      },
+      devHeaders
+    );
+    expect(createdDraft.status).toBe(200);
+    expect(createdDraft.json.result.isError).toBeUndefined();
+    const draftText: string = createdDraft.json.result.content[0].text;
+    expect(draftText).toContain("(draft)");
+    expect(draftText).toContain("CreatedBy: dev-agent");
+    const match = /T-\d{8}-[a-f0-9]{6}/.exec(draftText);
+    expect(match).not.toBeNull();
+    const draftTaskId = match![0];
+
+    // 2. /mcp/gemini 读取草稿单
+    const brief = await rpcCall(
+      `${baseUrl}/mcp/gemini/${geminiSecret}`,
+      {
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: { name: "get_task_brief", arguments: { id: draftTaskId } }
+      }
+    );
+    expect(brief.status).toBe(200);
+    expect(brief.json.result.content[0].text).toContain(`[draft] (rev 1)`);
+
+    // 3. /mcp/gemini 调 update_task_spec 补全方案并转为 ready
+    const updated = await rpcCall(
+      `${baseUrl}/mcp/gemini/${geminiSecret}`,
+      {
+        jsonrpc: "2.0",
+        id: 23,
+        method: "tools/call",
+        params: {
+          name: "update_task_spec",
+          arguments: {
+            id: draftTaskId,
+            expectedRevision: 1,
+            status: "ready",
+            priority: "P0",
+            objective: "Expose create_task_spec on dev and add update_task_spec on gemini.",
+            constraints: ["Minimal diff", "No secrets in logs"],
+            acceptanceCriteria: ["npm run check && npm test && npm run build pass"],
+            contextNotes: "Plan finalized with user."
+          }
+        }
+      }
+    );
+    expect(updated.status).toBe(200);
+    expect(updated.json.result.isError).toBeUndefined();
+    const updatedText: string = updated.json.result.content[0].text;
+    expect(updatedText).toContain(`# ${draftTaskId} [P0][ready] (rev 2)`);
+    expect(updatedText).toContain("Minimal diff");
+
+    // 4. /mcp/dev 调 list_tasks 能看到该单
+    const listed = await rpcCall(
+      `${baseUrl}/mcp/dev`,
+      {
+        jsonrpc: "2.0",
+        id: 24,
+        method: "tools/call",
+        params: { name: "list_tasks", arguments: { project: "agent-handoff-mcp" } }
+      },
+      devHeaders
+    );
+    expect(listed.status).toBe(200);
+    expect(listed.json.result.content[0].text).toContain(draftTaskId);
+
+    // 5. /mcp/dev 认领并提交结果
+    const claimed = await rpcCall(
+      `${baseUrl}/mcp/dev`,
+      {
+        jsonrpc: "2.0",
+        id: 25,
+        method: "tools/call",
+        params: { name: "claim_task", arguments: { id: draftTaskId, agentName: "codex" } }
+      },
+      devHeaders
+    );
+    expect(claimed.json.result.isError).toBeUndefined();
+
+    const submitted = await rpcCall(
+      `${baseUrl}/mcp/dev`,
+      {
+        jsonrpc: "2.0",
+        id: 26,
+        method: "tools/call",
+        params: {
+          name: "submit_task_result",
+          arguments: {
+            id: draftTaskId,
+            agentName: "codex",
+            expectedRevision: 3,
+            summary: "Implemented updateTask and update_task_spec.",
+            changedFiles: ["src/store.ts", "src/mcp-server.ts"],
+            verificationCommands: ["npm run check", "npm test", "npm run build"],
+            testsPassed: true
+          }
+        }
+      },
+      devHeaders
+    );
+    expect(submitted.json.result.content[0].text).toContain("status=in_review");
+
+    // 6. /mcp/gemini 验收通过
+    const reviewed = await rpcCall(
+      `${baseUrl}/mcp/gemini/${geminiSecret}`,
+      {
+        jsonrpc: "2.0",
+        id: 27,
+        method: "tools/call",
+        params: {
+          name: "review_task",
+          arguments: { id: draftTaskId, decision: "approve", notes: "LGTM" }
+        }
+      }
+    );
+    expect(reviewed.json.result.content[0].text).toContain("status=done");
   });
 });

@@ -63,6 +63,33 @@ export const CreateTaskInputSchema = z.object({
 });
 export type CreateTaskInput = z.infer<typeof CreateTaskInputSchema>;
 
+export const UpdateTaskInputSchema = z
+  .object({
+    id: z.string().trim().min(1),
+    expectedRevision: z.number().int().min(1).optional(),
+    title: z.string().trim().min(1).max(120).optional(),
+    priority: TaskPrioritySchema.optional(),
+    status: z.enum(["draft", "ready"]).optional(),
+    objective: z.string().trim().min(1).max(600).optional(),
+    targetFiles: z.array(z.string().trim().min(1).max(260)).max(20).optional(),
+    constraints: z.array(z.string().trim().min(1).max(200)).max(10).optional(),
+    acceptanceCriteria: z.array(z.string().trim().min(1).max(200)).max(10).optional(),
+    contextNotes: z.string().trim().max(2000).optional()
+  })
+  .refine(
+    (v) =>
+      v.title !== undefined ||
+      v.priority !== undefined ||
+      v.status !== undefined ||
+      v.objective !== undefined ||
+      v.targetFiles !== undefined ||
+      v.constraints !== undefined ||
+      v.acceptanceCriteria !== undefined ||
+      v.contextNotes !== undefined,
+    { message: "At least one updatable field must be provided." }
+  );
+export type UpdateTaskInput = z.infer<typeof UpdateTaskInputSchema>;
+
 export const SubmitResultInputSchema = z.object({
   id: z.string().trim().min(1),
   agentName: z.string().trim().min(1).max(64),
@@ -217,6 +244,47 @@ export class TaskStore {
       this.tasks.set(id, record);
       await this.persistLocked();
       return structuredClone(record);
+    });
+  }
+
+  async updateTask(rawInput: UpdateTaskInput): Promise<TaskRecord> {
+    this.ensureInit();
+    const input = UpdateTaskInputSchema.parse(rawInput);
+
+    return this.mutex.run(async () => {
+      const task = this.tasks.get(input.id);
+      if (!task) {
+        throw new TaskStoreError("NOT_FOUND", `Task '${input.id}' not found.`);
+      }
+      if (task.status !== "draft" && task.status !== "ready" && task.status !== "blocked") {
+        throw new TaskStoreError(
+          "INVALID_STATE",
+          `Task '${input.id}' is '${task.status}'. Only 'draft', 'ready', or 'blocked' tasks can be updated.`
+        );
+      }
+      if (input.expectedRevision !== undefined && task.revision !== input.expectedRevision) {
+        throw new TaskStoreError(
+          "CONFLICT",
+          `Revision mismatch for '${input.id}': expected ${input.expectedRevision}, actual ${task.revision}.`
+        );
+      }
+
+      const updated: TaskRecord = {
+        ...task,
+        title: input.title ?? task.title,
+        priority: input.priority ?? task.priority,
+        status: input.status ?? task.status,
+        objective: input.objective ?? task.objective,
+        targetFiles: input.targetFiles ?? task.targetFiles,
+        constraints: input.constraints ?? task.constraints,
+        acceptanceCriteria: input.acceptanceCriteria ?? task.acceptanceCriteria,
+        contextNotes: input.contextNotes ?? task.contextNotes,
+        revision: task.revision + 1,
+        updatedAt: new Date().toISOString()
+      };
+      this.tasks.set(input.id, updated);
+      await this.persistLocked();
+      return structuredClone(updated);
     });
   }
 

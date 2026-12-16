@@ -94,6 +94,43 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     expect(res.status).toBe(405);
   });
 
+  it("supports relaxed Accept headers, HEAD probes, and CORS preflight", async () => {
+    const initPayload = {
+      jsonrpc: "2.0",
+      id: 10,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "gemini-probe", version: "1.0" }
+      }
+    };
+
+    const jsonOnly = await rpcCall(`${baseUrl}/mcp/gemini/${geminiSecret}`, initPayload, {
+      Accept: "application/json"
+    });
+    expect(jsonOnly.status).toBe(200);
+    expect(jsonOnly.json.result.serverInfo.name).toBe("agent-handoff-gemini");
+
+    const wildcardAccept = await rpcCall(`${baseUrl}/mcp/gemini/${geminiSecret}`, initPayload, {
+      Accept: "*/*"
+    });
+    expect(wildcardAccept.status).toBe(200);
+
+    const headOk = await fetch(`${baseUrl}/mcp/gemini/${geminiSecret}`, { method: "HEAD" });
+    expect(headOk.status).toBe(200);
+
+    const headWrongSecret = await fetch(`${baseUrl}/mcp/gemini/wrong-secret`, { method: "HEAD" });
+    expect(headWrongSecret.status).toBe(403);
+
+    const preflight = await fetch(`${baseUrl}/mcp/gemini/${geminiSecret}`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://gemini.google.com" }
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
   it("isolates tool schemas (7 for Gemini vs 4 for Dev) and completes cross-agent handoff", async () => {
     const devHeaders = { Authorization: `Bearer ${devToken}` };
 

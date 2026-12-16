@@ -15,7 +15,70 @@ export function createApp(deps: AppDependencies) {
   const app = express();
   app.disable("x-powered-by");
 
+  const enableAccessLog = process.env.NODE_ENV !== "test" && !process.env.VITEST;
+
+  const getRedactedEndpoint = (reqPath: string): string => {
+    if (
+      reqPath === config.geminiEndpoint.path ||
+      reqPath.startsWith(`${config.geminiEndpoint.path}/`)
+    ) {
+      return "gemini";
+    }
+    if (reqPath === config.devEndpoint.path) {
+      return "dev";
+    }
+    if (reqPath === "/healthz") {
+      return "/healthz";
+    }
+    return "other";
+  };
+
+  // 标准 MCP Streamable HTTP CORS 支持（兼容浏览器端调试及 Gemini 跨源校验）
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, HEAD, DELETE, OPTIONS");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version"
+    );
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version");
+
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: config.limits.maxBodyBytes }));
+
+  // 严格脱敏的访问观测日志：仅记录端点标签、HTTP/RPC 方法、状态码与关键协议头，严禁打印密钥/Token/Body
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const startMs = Date.now();
+    const rawAccept = typeof req.headers.accept === "string" ? req.headers.accept : "-";
+    res.on("finish", () => {
+      if (!enableAccessLog) return;
+      const endpoint = getRedactedEndpoint(req.path);
+      if (endpoint === "/healthz") return;
+      const elapsedMs = Date.now() - startMs;
+      const protoVer =
+        typeof req.headers["mcp-protocol-version"] === "string"
+          ? req.headers["mcp-protocol-version"]
+          : "-";
+      const ua =
+        typeof req.headers["user-agent"] === "string"
+          ? req.headers["user-agent"].slice(0, 80)
+          : "-";
+      const rpcMethod =
+        req.body && typeof req.body === "object" && typeof (req.body as { method?: unknown }).method === "string"
+          ? (req.body as { method: string }).method
+          : "-";
+      console.info(
+        `[http] endpoint=${endpoint} method=${req.method} rpc=${rpcMethod} status=${res.statusCode} ms=${elapsedMs} proto=${protoVer} accept="${rawAccept}" ua="${ua}"`
+      );
+    });
+    next();
+  });
 
   // 仅用于本机/运维探活，Nginx 对外屏蔽该路径
   app.get("/healthz", (_req, res) => {
@@ -27,6 +90,14 @@ export function createApp(deps: AppDependencies) {
   });
 
   const handleMcpPost = (profile: McpProfile) => async (req: Request, res: Response) => {
+    // 兼容部分远程 MCP 客户端仅发送 Accept: application/json、*/* 或缺省 Accept，避免 SDK 误返 406
+    const acceptHeader = typeof req.headers.accept === "string" ? req.headers.accept : "";
+    const hasJson = acceptHeader.includes("application/json");
+    const hasSse = acceptHeader.includes("text/event-stream");
+    if (!hasJson || !hasSse) {
+      req.headers.accept = "application/json, text/event-stream";
+    }
+
     const server = createMcpServer(store, profile);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
@@ -51,6 +122,10 @@ export function createApp(deps: AppDependencies) {
       }
       console.error(`[${profile}] MCP transport error:`, err);
     }
+  };
+
+  const handleHeadOk = (_req: Request, res: Response) => {
+    res.status(200).end();
   };
 
   const handleMethodNotAllowed = (_req: Request, res: Response) => {
@@ -78,6 +153,7 @@ export function createApp(deps: AppDependencies) {
   };
 
   app.post(geminiRoute, geminiGuard, handleMcpPost("gemini"));
+  app.head(geminiRoute, geminiGuard, handleHeadOk);
   app.get(geminiRoute, geminiGuard, handleMethodNotAllowed);
   app.delete(geminiRoute, geminiGuard, handleMethodNotAllowed);
 
@@ -93,6 +169,7 @@ export function createApp(deps: AppDependencies) {
   };
 
   app.post(config.devEndpoint.path, devGuard, handleMcpPost("dev"));
+  app.head(config.devEndpoint.path, devGuard, handleHeadOk);
   app.get(config.devEndpoint.path, devGuard, handleMethodNotAllowed);
   app.delete(config.devEndpoint.path, devGuard, handleMethodNotAllowed);
 

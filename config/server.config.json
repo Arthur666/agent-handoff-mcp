@@ -1,0 +1,18 @@
+{
+  "host": "127.0.0.1",
+  "port": 3100,
+  "dataFile": "./data/tasks.json",
+  "geminiEndpoint": {
+    "path": "/mcp/gemini",
+    "pathSecretEnv": "MCP_GEMINI_PATH_SECRET"
+  },
+  "devEndpoint": {
+    "path": "/mcp/dev",
+    "requireBearerAuth": true,
+    "bearerTokenEnv": "MCP_DEV_TOKEN"
+  },
+  "limits": {
+    "maxTasks": 500,
+    "maxBodyBytes": 262144
+  }
+}

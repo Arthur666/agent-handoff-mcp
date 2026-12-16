@@ -1,0 +1,10 @@
+node_modules/
+dist/
+data/
+.env
+.env.*
+!.env.example
+.ai-handoff/
+*.log
+.DS_Store
+Thumbs.db

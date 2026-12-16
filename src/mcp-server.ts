@@ -25,7 +25,7 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
     version: "1.1.0"
   });
 
-  // ===== 1~4: 双端共享的 4 个核心执行工具（Antigravity / Codex 仅见此精简集合） =====
+  // ===== 1~5: 双端共享的 5 个核心协作工具（Antigravity / Codex 仅见此精简集合） =====
 
   server.registerTool(
     "list_tasks",
@@ -149,25 +149,70 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
     }
   );
 
-  // ===== 5~7: 仅对 Gemini 规划/验收端开放的管理工具 =====
+  server.registerTool(
+    "create_task_spec",
+    {
+      title: "Create Structured Task Spec",
+      description:
+        profile === "dev"
+          ? "Create a draft task spec from local repo context for Web Gemini planning/refinement."
+          : "Distill planning discussions into a concise, high-signal engineering spec for Antigravity or Codex.",
+      inputSchema: {
+        project: z.string().min(1).max(64).describe("Repository or project identifier"),
+        title: z.string().min(1).max(120).describe("Short actionable title"),
+        priority: TaskPrioritySchema.default("P1"),
+        status: z.enum(["draft", "ready"]).default(profile === "dev" ? "draft" : "ready"),
+        objective: z.string().min(1).max(600).describe("Clear goal and expected outcome (max 600 chars)"),
+        targetFiles: z.array(z.string().max(260)).max(20).default([]).describe("Key files to inspect or edit"),
+        constraints: z.array(z.string().max(200)).max(10).default([]).describe("Minimal-diff / safety constraints"),
+        acceptanceCriteria: z.array(z.string().max(200)).max(10).default([]).describe("Testable completion checks"),
+        contextNotes: z.string().max(2000).default("").describe("Distilled logs or root-cause summary only"),
+        createdBy: z
+          .string()
+          .max(64)
+          .default(profile === "dev" ? "dev-agent" : "gemini-web")
+          .describe(
+            profile === "dev"
+              ? "Calling agent identifier; prefer explicit 'codex' or 'antigravity'"
+              : "Creator identifier (default 'gemini-web')"
+          )
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false
+      }
+    },
+    async (args) => {
+      try {
+        const task = await store.createTask(args);
+        return okText(`Created ${task.id} (${task.status}).\n\n${formatTaskCompact(task)}`);
+      } catch (err) {
+        return errText(err);
+      }
+    }
+  );
+
+  // ===== 6~8: 仅对 Gemini 规划/验收端开放的管理工具 =====
   if (profile === "gemini") {
     server.registerTool(
-      "create_task_spec",
+      "update_task_spec",
       {
-        title: "Create Structured Task Spec",
+        title: "Update Structured Task Spec",
         description:
-          "Distill planning discussions into a concise, high-signal engineering spec for Antigravity or Codex.",
+          "Update a draft, ready, or blocked task spec in place (e.g. refine objective, files, constraints, acceptance criteria, and promote draft to ready).",
         inputSchema: {
-          project: z.string().min(1).max(64).describe("Repository or project identifier"),
-          title: z.string().min(1).max(120).describe("Short actionable title"),
-          priority: TaskPrioritySchema.default("P1"),
-          status: z.enum(["draft", "ready"]).default("ready"),
-          objective: z.string().min(1).max(600).describe("Clear goal and expected outcome (max 600 chars)"),
-          targetFiles: z.array(z.string().max(260)).max(20).default([]).describe("Key files to inspect or edit"),
-          constraints: z.array(z.string().max(200)).max(10).default([]).describe("Minimal-diff / safety constraints"),
-          acceptanceCriteria: z.array(z.string().max(200)).max(10).default([]).describe("Testable completion checks"),
-          contextNotes: z.string().max(2000).default("").describe("Distilled logs or root-cause summary only"),
-          createdBy: z.string().max(64).default("gemini-web")
+          id: z.string().min(1).describe("Task ID to update"),
+          expectedRevision: z.number().int().min(1).optional().describe("Optional optimistic lock revision"),
+          title: z.string().min(1).max(120).optional().describe("Updated short actionable title"),
+          priority: TaskPrioritySchema.optional().describe("Updated priority"),
+          status: z.enum(["draft", "ready"]).optional().describe("Updated status ('draft' or 'ready')"),
+          objective: z.string().min(1).max(600).optional().describe("Updated goal and expected outcome (max 600 chars)"),
+          targetFiles: z.array(z.string().max(260)).max(20).optional().describe("Updated key files to inspect or edit"),
+          constraints: z.array(z.string().max(200)).max(10).optional().describe("Updated minimal-diff / safety constraints"),
+          acceptanceCriteria: z.array(z.string().max(200)).max(10).optional().describe("Updated testable completion checks"),
+          contextNotes: z.string().max(2000).optional().describe("Updated distilled logs or root-cause summary")
         },
         annotations: {
           readOnlyHint: false,
@@ -178,8 +223,8 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
       },
       async (args) => {
         try {
-          const task = await store.createTask(args);
-          return okText(`Created ${task.id} (${task.status}).\n\n${formatTaskCompact(task)}`);
+          const task = await store.updateTask(args);
+          return okText(formatTaskCompact(task));
         } catch (err) {
           return errText(err);
         }

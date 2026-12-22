@@ -3,7 +3,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { readOptionalAsset } from "./assets.js";
 import type { AppConfig } from "./config.js";
 import { createMcpServer, type McpProfile } from "./mcp-server.js";
-import { timingSafeStringEqual, verifyBearerToken } from "./security.js";
+import { FixedWindowRateLimiter, timingSafeStringEqual, verifyBearerToken } from "./security.js";
 import type { TaskStore } from "./store.js";
 
 const STATIC_ICON_ASSETS = [
@@ -20,6 +20,18 @@ export function createApp(deps: AppDependencies) {
   const { config, store } = deps;
   const app = express();
   app.disable("x-powered-by");
+  // 仅信任本机回环反代（同机 Nginx）的 X-Forwarded-For，使 req.ip 反映真实客户端 IP 供限流使用
+  app.set("trust proxy", "loopback");
+  const startedAt = Date.now();
+
+  const rateLimitPerMin = config.limits.rateLimitPerMin ?? 120;
+  const rateLimiter =
+    rateLimitPerMin > 0 ? new FixedWindowRateLimiter({ limit: rateLimitPerMin, windowMs: 60_000, maxKeys: 1024 }) : null;
+  const mcpServerOptions = {
+    maxResponseChars: config.limits.maxResponseChars,
+    toolGroups: config.toolGroups,
+    serverIconUrl: config.serverIconUrl ?? null
+  };
 
   const enableAccessLog = process.env.NODE_ENV !== "test" && !process.env.VITEST;
 
@@ -56,6 +68,23 @@ export function createApp(deps: AppDependencies) {
     next();
   });
 
+  // MCP 端点有界限流（放在 JSON 解析之前，超限请求不再消耗解析与鉴权开销）
+  if (rateLimiter) {
+    app.use([config.geminiEndpoint.path, config.devEndpoint.path], (req: Request, res: Response, next: NextFunction) => {
+      const decision = rateLimiter.hit(req.ip ?? req.socket.remoteAddress ?? "unknown");
+      if (!decision.allowed) {
+        res.setHeader("Retry-After", String(decision.retryAfterSec));
+        res.status(429).json({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: `Rate limit exceeded; retry after ${decision.retryAfterSec}s.` },
+          id: null
+        });
+        return;
+      }
+      next();
+    });
+  }
+
   app.use(express.json({ limit: config.limits.maxBodyBytes }));
 
   // 严格脱敏的访问观测日志：仅记录端点标签、HTTP/RPC 方法、状态码与关键协议头，严禁打印密钥/Token/Body
@@ -91,8 +120,33 @@ export function createApp(deps: AppDependencies) {
     res.json({
       ok: true,
       service: "agent-handoff-mcp",
-      tasksCount: store.count()
+      tasksCount: store.count(),
+      writeLocked: store.isWriteLocked(),
+      uptimeSec: Math.round((Date.now() - startedAt) / 1000),
+      rssMb: Math.round((process.memoryUsage.rss() / 1_048_576) * 10) / 10,
+      statusCounts: store.statusCounts(),
+      rateLimitKeys: rateLimiter?.size ?? 0
     });
+  });
+
+  // 本机运维写入熔断开关（Nginx 对外屏蔽 /admin/）：需有效 dev Bearer Token，或来自回环地址且未经代理转发
+  app.post("/admin/write-lock", (req: Request, res: Response) => {
+    const remote = req.socket.remoteAddress ?? "";
+    const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+    const isForwarded = req.headers["x-forwarded-for"] !== undefined || req.headers["x-real-ip"] !== undefined;
+    const hasToken = verifyBearerToken(req.headers.authorization, config.devBearerToken);
+    if (!hasToken && !(isLoopback && !isForwarded)) {
+      res.status(403).json({ error: "Forbidden" });
+      return;
+    }
+    const locked = (req.body as { locked?: unknown } | undefined)?.locked;
+    if (typeof locked !== "boolean") {
+      res.status(400).json({ error: "Body must be JSON { \"locked\": boolean }" });
+      return;
+    }
+    store.setWriteLocked(locked);
+    console.info(`[admin] write lock set to ${locked}`);
+    res.json({ ok: true, writeLocked: store.isWriteLocked() });
   });
 
   // 静态图标路由（供浏览器与远程 MCP 客户端直接拉取 favicon / icon）
@@ -118,7 +172,7 @@ export function createApp(deps: AppDependencies) {
       req.headers.accept = "application/json, text/event-stream";
     }
 
-    const server = createMcpServer(store, profile);
+    const server = createMcpServer(store, profile, mcpServerOptions);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true
@@ -199,6 +253,17 @@ export function createApp(deps: AppDependencies) {
       res.status(400).json({
         jsonrpc: "2.0",
         error: { code: -32700, message: "Parse error: invalid JSON payload" },
+        id: null
+      });
+      return;
+    }
+    if ((err as { type?: unknown })?.type === "entity.too.large" || (err as { status?: unknown })?.status === 413) {
+      res.status(413).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32000,
+          message: `Payload too large: request body exceeds ${config.limits.maxBodyBytes} bytes`
+        },
         id: null
       });
       return;

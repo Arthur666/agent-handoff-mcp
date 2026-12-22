@@ -55,7 +55,17 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
         requireBearerAuth: true,
         bearerTokenEnv: "MCP_DEV_TOKEN"
       },
-      limits: { maxTasks: 100, maxBodyBytes: 262144 }
+      limits: {
+        maxTasks: 100,
+        maxBodyBytes: 262144,
+        maxResponseChars: 16000,
+        claimLeaseTtlSec: 1800,
+        maxCheckpoints: 5,
+        autoPruneTerminalTasks: true,
+        rateLimitPerMin: 1000
+      },
+      writeLocked: false,
+      toolGroups: { read: true, execute: true, plan: true, review: true, admin: true }
     };
 
     const app = createApp({ config, store });
@@ -388,7 +398,7 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     expect(reviewed.json.result.content[0].text).toContain("status=done");
   });
 
-  it("returns HTTPS serverInfo.icons on MCP initialize and serves /favicon.ico and /icon.png with CORP header", async () => {
+  it("only returns serverInfo.icons when MCP_ICON_URL is configured and serves /favicon.ico and /icon.png with CORP header", async () => {
     const initPayload = {
       jsonrpc: "2.0",
       id: 99,
@@ -403,18 +413,15 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     const expectedPng = await fs.readFile(path.resolve(process.cwd(), "assets/icon.png"));
     const expectedIco = await fs.readFile(path.resolve(process.cwd(), "assets/favicon.ico"));
 
+    const prevIconUrl = process.env.MCP_ICON_URL;
+    delete process.env.MCP_ICON_URL;
     const geminiInit = await rpcCall(`${baseUrl}/mcp/gemini/${geminiSecret}`, initPayload);
     expect(geminiInit.status).toBe(200);
-    expect(geminiInit.json.result.serverInfo.icons).toEqual([
-      {
-        src: "https://arthur-ai.duckdns.org/icon.png",
-        mimeType: "image/png",
-        sizes: ["128x128"]
-      }
-    ]);
-    expect(geminiInit.json.result.serverInfo.icons[0].src.startsWith("data:")).toBe(false);
+    // 未配置图标时不再下发内置个人域名图标
+    expect(geminiInit.json.result.serverInfo.icons).toBeUndefined();
+    expect(geminiInit.json.result.instructions).toContain("get_task_brief");
+    expect(geminiInit.json.result.instructions.length).toBeLessThanOrEqual(600);
 
-    const prevIconUrl = process.env.MCP_ICON_URL;
     process.env.MCP_ICON_URL = "https://custom.example.com/custom-icon.png";
     try {
       const devInit = await rpcCall(`${baseUrl}/mcp/dev`, initPayload, {
@@ -449,5 +456,204 @@ describe("MCP Streamable HTTP E2E (Gemini + Antigravity/Codex)", () => {
     expect(pngRes.headers.get("cache-control")).toBe("public, max-age=86400");
     expect(pngRes.headers.get("cross-origin-resource-policy")).toBe("cross-origin");
     expect(Buffer.from(await pngRes.arrayBuffer()).equals(expectedPng)).toBe(true);
+  });
+});
+
+describe("P0/P1 guardrails over HTTP (write fuse, 413, 429, healthz, tool groups)", () => {
+  let tmpDir: string;
+  let store: TaskStore;
+  const servers: Server[] = [];
+  const devToken = "guard-dev-token-123";
+
+  function makeConfig(dataFile: string, overrides: Partial<AppConfig["limits"]> = {}, extra: Partial<AppConfig> = {}): AppConfig {
+    return {
+      host: "127.0.0.1",
+      port: 0,
+      dataFile,
+      resolvedDataFile: dataFile,
+      geminiPathSecret: null,
+      devBearerToken: devToken,
+      geminiEndpoint: { path: "/mcp/gemini", pathSecretEnv: "MCP_GEMINI_PATH_SECRET" },
+      devEndpoint: { path: "/mcp/dev", requireBearerAuth: true, bearerTokenEnv: "MCP_DEV_TOKEN" },
+      limits: {
+        maxTasks: 100,
+        maxBodyBytes: 4096,
+        maxResponseChars: 16000,
+        claimLeaseTtlSec: 1800,
+        maxCheckpoints: 5,
+        autoPruneTerminalTasks: true,
+        rateLimitPerMin: 1000,
+        ...overrides
+      },
+      writeLocked: false,
+      toolGroups: { read: true, execute: true, plan: true, review: true, admin: true },
+      ...extra
+    };
+  }
+
+  async function listen(config: AppConfig): Promise<string> {
+    const app = createApp({ config, store });
+    const server = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    servers.push(server);
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  beforeAll(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-guard-"));
+    store = new TaskStore(path.join(tmpDir, "tasks.json"), 100);
+    await store.init();
+  });
+
+  afterAll(async () => {
+    await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("rejects oversized bodies with a normalized 413 JSON-RPC error", async () => {
+    const baseUrl = await listen(makeConfig(path.join(tmpDir, "tasks.json")));
+    const res = await rpcCall(`${baseUrl}/mcp/gemini`, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "list_tasks", arguments: { project: "x".repeat(8000) } }
+    });
+    expect(res.status).toBe(413);
+    expect(res.json.error.code).toBe(-32000);
+    expect(res.json.error.message).toContain("Payload too large");
+    expect(JSON.stringify(res.json)).not.toContain("at ");
+  });
+
+  it("returns 429 with Retry-After once the per-IP budget is exhausted", async () => {
+    const baseUrl = await listen(makeConfig(path.join(tmpDir, "tasks.json"), { rateLimitPerMin: 3 }));
+    const payload = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+    for (let i = 0; i < 3; i++) {
+      const ok = await rpcCall(`${baseUrl}/mcp/gemini`, payload);
+      expect(ok.status).toBe(200);
+    }
+    const res = await fetch(`${baseUrl}/mcp/gemini`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify(payload)
+    });
+    expect(res.status).toBe(429);
+    expect(Number(res.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect((await res.json()).error.code).toBe(-32000);
+
+    // /healthz 不计入限流且暴露脱敏指标
+    const health = await (await fetch(`${baseUrl}/healthz`)).json();
+    expect(health.ok).toBe(true);
+    expect(health.writeLocked).toBe(false);
+    expect(typeof health.uptimeSec).toBe("number");
+    expect(health.rssMb).toBeGreaterThan(0);
+    expect(health.statusCounts).toHaveProperty("ready");
+    expect(health.rateLimitKeys).toBe(1);
+  });
+
+  it("toggles the write fuse via /admin/write-lock and keeps reads available", async () => {
+    const baseUrl = await listen(makeConfig(path.join(tmpDir, "tasks.json")));
+    const devHeaders = { Authorization: `Bearer ${devToken}` };
+
+    const forwarded = await fetch(`${baseUrl}/admin/write-lock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.9" },
+      body: JSON.stringify({ locked: true })
+    });
+    expect(forwarded.status).toBe(403);
+
+    const badBody = await fetch(`${baseUrl}/admin/write-lock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ locked: "yes" })
+    });
+    expect(badBody.status).toBe(400);
+
+    const lock = await fetch(`${baseUrl}/admin/write-lock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...devHeaders, "X-Forwarded-For": "203.0.113.9" },
+      body: JSON.stringify({ locked: true })
+    });
+    expect(lock.status).toBe(200);
+    expect((await lock.json()).writeLocked).toBe(true);
+
+    const create = await rpcCall(`${baseUrl}/mcp/gemini`, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "create_task_spec", arguments: { project: "p", title: "t", objective: "o" } }
+    });
+    expect(create.json.result.isError).toBe(true);
+    expect(create.json.result.content[0].text).toMatch(/^\[ERR:WRITE_LOCKED\] .+ \| Next: /);
+
+    const list = await rpcCall(`${baseUrl}/mcp/dev`, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "list_tasks", arguments: {} }
+    }, devHeaders);
+    expect(list.json.result.isError).toBeUndefined();
+
+    const health = await (await fetch(`${baseUrl}/healthz`)).json();
+    expect(health.writeLocked).toBe(true);
+
+    const unlock = await fetch(`${baseUrl}/admin/write-lock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ locked: false })
+    });
+    expect(unlock.status).toBe(200);
+    const created = await rpcCall(`${baseUrl}/mcp/gemini`, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "create_task_spec", arguments: { project: "p", title: "t", objective: "o" } }
+    });
+    expect(created.json.result.isError).toBeUndefined();
+
+    const missing = await rpcCall(`${baseUrl}/mcp/gemini`, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "get_task_brief", arguments: { id: "T-00000000-000000" } }
+    });
+    expect(missing.json.result.content[0].text).toContain("[ERR:NOT_FOUND]");
+    expect(missing.json.result.content[0].text).toContain("Next: call list_tasks");
+  });
+
+  it("hides tools of disabled groups and truncates oversized list output", async () => {
+    const baseUrl = await listen(
+      makeConfig(path.join(tmpDir, "tasks.json"), { maxResponseChars: 1000 }, {
+        toolGroups: { read: true, execute: true, plan: true, review: true, admin: false }
+      })
+    );
+    const tools = await rpcCall(`${baseUrl}/mcp/gemini`, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+    const names = tools.json.result.tools.map((t: { name: string }) => t.name);
+    expect(names).toHaveLength(7);
+    expect(names).not.toContain("cancel_or_delete_task");
+
+    for (let i = 0; i < 20; i++) {
+      await store.createTask({
+        project: "trunc",
+        title: `Task with a fairly long descriptive title number ${i}`,
+        priority: "P2",
+        status: "ready",
+        objective: "o",
+        targetFiles: [],
+        constraints: [],
+        acceptanceCriteria: [],
+        contextNotes: "",
+        createdBy: "gemini-web"
+      });
+    }
+    const list = await rpcCall(`${baseUrl}/mcp/gemini`, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "list_tasks", arguments: { project: "trunc", limit: 50 } }
+    });
+    const text: string = list.json.result.content[0].text;
+    expect(text.length).toBeLessThanOrEqual(1000);
+    expect(text).toContain("[truncated");
   });
 });

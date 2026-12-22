@@ -13,6 +13,19 @@
   },
   "limits": {
     "maxTasks": 500,
-    "maxBodyBytes": 262144
+    "maxBodyBytes": 262144,
+    "maxResponseChars": 16000,
+    "claimLeaseTtlSec": 1800,
+    "maxCheckpoints": 5,
+    "autoPruneTerminalTasks": true,
+    "rateLimitPerMin": 120
+  },
+  "writeLocked": false,
+  "toolGroups": {
+    "read": true,
+    "execute": true,
+    "plan": true,
+    "review": true,
+    "admin": true
   }
 }

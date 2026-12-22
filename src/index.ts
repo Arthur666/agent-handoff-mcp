@@ -11,7 +11,12 @@ async function main() {
     );
   }
 
-  const store = new TaskStore(config.resolvedDataFile, config.limits.maxTasks);
+  const store = new TaskStore(config.resolvedDataFile, config.limits.maxTasks, {
+    claimLeaseTtlSec: config.limits.claimLeaseTtlSec,
+    maxCheckpoints: config.limits.maxCheckpoints,
+    autoPruneTerminalTasks: config.limits.autoPruneTerminalTasks,
+    writeLocked: config.writeLocked
+  });
   await store.init();
 
   const app = createApp({ config, store });
@@ -21,6 +26,9 @@ async function main() {
       `[mcp] Gemini endpoint: ${config.geminiEndpoint.path}${config.geminiPathSecret ? "/<secret>" : ""}`
     );
     console.log(`[mcp] Dev endpoint (Antigravity/Codex): ${config.devEndpoint.path}`);
+    if (config.writeLocked) {
+      console.log("[mcp] Write lock is ON: write tools return WRITE_LOCKED.");
+    }
   });
 
   const shutdown = (signal: string) => {

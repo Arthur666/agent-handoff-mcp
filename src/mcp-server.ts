@@ -9,6 +9,8 @@ import {
   TaskStatusSchema,
   TaskStoreError,
   truncateText,
+  type TaskRecord,
+  type TaskStatus,
   type TaskStoreErrorCode,
   type TaskStore
 } from "./store.js";
@@ -24,15 +26,33 @@ export interface McpServerOptions {
   serverIconUrl?: string | null;
 }
 
+export interface TruncatedJsonEnvelope {
+  truncated: true;
+  id: string;
+  revision: number;
+  status: TaskStatus;
+  hint: string;
+  preview: string;
+}
+
+function isHttpUrl(raw: string): boolean {
+  try {
+    const { protocol } = new URL(raw);
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 仅在显式配置 MCP_ICON_URL 或 serverIconUrl 时下发 icons；未配置返回 undefined（不再内置个人域名）。
+ * 仅在显式配置 MCP_ICON_URL 或 serverIconUrl 且协议为 http(s) 时下发 icons；未配置或非法返回 undefined。
  */
 export function getServerIcons(
   env: NodeJS.ProcessEnv = process.env,
   configuredUrl?: string | null
 ): Icon[] | undefined {
   const iconUrl = env.MCP_ICON_URL?.trim() || configuredUrl?.trim();
-  if (!iconUrl) return undefined;
+  if (!iconUrl || !isHttpUrl(iconUrl)) return undefined;
   return [
     {
       src: iconUrl,
@@ -80,8 +100,49 @@ export function formatToolError(err: unknown): string {
   if (err instanceof TaskStoreError) {
     return `[ERR:${err.code}] ${err.message} | Next: ${ERROR_HINTS[err.code]}`;
   }
+  if (err instanceof z.ZodError) {
+    const summary = err.issues
+      .slice(0, 3)
+      .map((i) => `${i.path.join(".") || "input"}: ${i.message}`)
+      .join("; ");
+    const extra = err.issues.length > 3 ? ` (+${err.issues.length - 3} more)` : "";
+    return `[ERR:INVALID_INPUT] ${summary}${extra} | Next: check parameter types/limits and retry.`;
+  }
   const message = err instanceof Error ? err.message : String(err);
   return `Error: ${message}`;
+}
+
+/**
+ * 在 format="json" 超过 maxChars 时返回合法 JSON 降级信封，避免硬截断破坏 JSON 结构。
+ */
+export function formatTaskJsonBounded(task: TaskRecord, maxChars: number, staleLease: boolean): string {
+  const full = JSON.stringify(task);
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || full.length <= maxChars) {
+    return full;
+  }
+  const compact = formatTaskCompact(task, { staleLease });
+  const hint = "use format=compact; full JSON exceeds the response limit";
+  const makeEnvelope = (preview: string): string => {
+    const envelope: TruncatedJsonEnvelope = {
+      truncated: true,
+      id: task.id,
+      revision: task.revision,
+      status: task.status,
+      hint,
+      preview
+    };
+    return JSON.stringify(envelope);
+  };
+  const emptyLen = makeEnvelope("").length;
+  let budget = Math.max(0, maxChars - emptyLen);
+  let candidate = makeEnvelope(compact.slice(0, budget));
+  // JSON 转义可能放大长度，收敛至严格不超过 maxChars
+  while (candidate.length > maxChars && budget > 0) {
+    const overflow = candidate.length - maxChars;
+    budget = Math.max(0, budget - Math.max(1, overflow));
+    candidate = makeEnvelope(compact.slice(0, budget));
+  }
+  return candidate;
 }
 
 function errText(err: unknown) {
@@ -166,11 +227,16 @@ export function createMcpServer(store: TaskStore, profile: McpProfile, options: 
     async ({ id, format }) => {
       try {
         const task = store.getTask(id);
+        const staleLease = store.isLeaseStale(task);
         const text =
           format === "json"
-            ? JSON.stringify(task)
-            : formatTaskCompact(task, { staleLease: store.isLeaseStale(task) });
-        return okText(truncateText(text, maxChars, "use format=compact; full fields exceed the response limit"));
+            ? formatTaskJsonBounded(task, maxChars, staleLease)
+            : truncateText(
+                formatTaskCompact(task, { staleLease }),
+                maxChars,
+                "use format=compact; full fields exceed the response limit"
+              );
+        return okText(text);
       } catch (err) {
         return errText(err);
       }

@@ -51,8 +51,8 @@ export function createApp(deps: AppDependencies) {
     return "other";
   };
 
-  // 标准 MCP Streamable HTTP CORS 支持（兼容浏览器端调试及 Gemini 跨源校验）
-  app.use((req: Request, res: Response, next: NextFunction) => {
+  // 标准 MCP Streamable HTTP CORS 支持（仅作用于 MCP 端点，不对 /admin/* 与 /healthz 开放跨域）
+  app.use([config.geminiEndpoint.path, config.devEndpoint.path], (req: Request, res: Response, next: NextFunction) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, HEAD, DELETE, OPTIONS");
     res.setHeader(
@@ -129,13 +129,19 @@ export function createApp(deps: AppDependencies) {
     });
   });
 
-  // 本机运维写入熔断开关（Nginx 对外屏蔽 /admin/）：需有效 dev Bearer Token，或来自回环地址且未经代理转发
+  // 本机运维写入熔断开关（Nginx 对外屏蔽 /admin/）：需有效 dev Bearer Token，或来自回环地址且未经代理转发、无浏览器 Origin 头
   app.post("/admin/write-lock", (req: Request, res: Response) => {
     const remote = req.socket.remoteAddress ?? "";
     const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-    const isForwarded = req.headers["x-forwarded-for"] !== undefined || req.headers["x-real-ip"] !== undefined;
+    const isForwarded =
+      req.headers["x-forwarded-for"] !== undefined ||
+      req.headers["x-real-ip"] !== undefined ||
+      req.headers.forwarded !== undefined ||
+      req.headers["cf-connecting-ip"] !== undefined ||
+      req.headers.via !== undefined;
+    const hasOrigin = req.headers.origin !== undefined;
     const hasToken = verifyBearerToken(req.headers.authorization, config.devBearerToken);
-    if (!hasToken && !(isLoopback && !isForwarded)) {
+    if (!hasToken && !(isLoopback && !isForwarded && !hasOrigin)) {
       res.status(403).json({ error: "Forbidden" });
       return;
     }
@@ -178,15 +184,27 @@ export function createApp(deps: AppDependencies) {
       enableJsonResponse: true
     });
 
+    let cleaned = false;
+    const cleanup = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      const results = await Promise.allSettled([transport.close(), server.close()]);
+      for (const r of results) {
+        if (r.status === "rejected") {
+          console.error(`[${profile}] MCP cleanup error:`, r.reason);
+        }
+      }
+    };
+
     res.on("close", () => {
-      void transport.close();
-      void server.close();
+      void cleanup();
     });
 
     try {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (err) {
+      await cleanup();
       if (!res.headersSent) {
         res.status(500).json({
           jsonrpc: "2.0",

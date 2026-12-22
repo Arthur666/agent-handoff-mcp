@@ -2,6 +2,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 
+const RateLimitPerMinSchema = z.number().int().min(0).max(100_000).default(120);
+
+const HttpUrlSchema = z
+  .string()
+  .url()
+  .refine((u) => {
+    try {
+      const { protocol } = new URL(u);
+      return protocol === "https:" || protocol === "http:";
+    } catch {
+      return false;
+    }
+  }, "serverIconUrl must use http:// or https://");
+
 const ConfigSchema = z.object({
   host: z.string().min(1).default("127.0.0.1"),
   port: z.number().int().min(0).max(65535).default(3100),
@@ -28,13 +42,13 @@ const ConfigSchema = z.object({
       // 达到 maxTasks 时自动淘汰最旧的 done/cancelled 任务
       autoPruneTerminalTasks: z.boolean().default(true),
       // 每个客户端 IP 每分钟请求上限（作用于 MCP 端点）；0 表示关闭限流
-      rateLimitPerMin: z.number().int().min(0).max(100_000).default(120)
+      rateLimitPerMin: RateLimitPerMinSchema
     })
     .default({}),
   // 写入熔断：true 时所有写工具 Fail-Closed 返回 WRITE_LOCKED（可被 MCP_WRITE_LOCKED 覆盖）
   writeLocked: z.boolean().default(false),
   // MCP serverInfo.icons 图标地址；未配置且无 MCP_ICON_URL 时不下发 icons
-  serverIconUrl: z.string().url().optional(),
+  serverIconUrl: HttpUrlSchema.optional(),
   // 按组开关工具子集（默认全开）；dev 端点本身只注册 read/execute/plan 中的 5 个工具
   toolGroups: z
     .object({
@@ -83,7 +97,8 @@ export function loadConfig(configPathArg?: string, env: NodeJS.ProcessEnv = proc
     : undefined;
 
   const rateEnv = env.MCP_RATE_LIMIT_PER_MIN?.trim();
-  const rateOverride = rateEnv && /^\d+$/.test(rateEnv) ? Number(rateEnv) : undefined;
+  const rateOverride =
+    rateEnv && /^\d+$/.test(rateEnv) ? RateLimitPerMinSchema.parse(Number(rateEnv)) : undefined;
 
   return {
     ...parsed,

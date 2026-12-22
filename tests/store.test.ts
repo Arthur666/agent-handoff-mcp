@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   formatTaskCompact,
   formatTaskListCompact,
@@ -297,6 +297,8 @@ describe("TaskStore", () => {
     });
     expect(unblocked.status).toBe("ready");
     expect(unblocked.revision).toBe(4);
+    expect(unblocked.claimedBy).toBeNull();
+    expect(unblocked.claimedAt).toBeNull();
 
     await store.cancelOrDeleteTask(blockedTask.id, false);
     await expect(
@@ -501,5 +503,151 @@ describe("TaskStore P0/P1 enhancements", () => {
     expect(cut.length).toBeLessThanOrEqual(1000);
     expect(cut).toContain("[truncated");
     expect(cut).toContain("Next:");
+  });
+
+  it("DEF-001: persists max-length review notes with long reviewer and reloads cleanly", async () => {
+    const store = new TaskStore(dataFile, 50);
+    await store.init();
+    const t = await store.createTask(baseInput);
+    await store.claimTask(t.id, "codex");
+    await store.submitResult({ id: t.id, agentName: "codex", ...submitBase });
+
+    const longReviewer = "r".repeat(64);
+    const longNotes = "n".repeat(800);
+    const reviewed = await store.reviewTask({
+      id: t.id,
+      decision: "approve",
+      reviewer: longReviewer,
+      notes: longNotes
+    });
+    expect(reviewed.status).toBe("done");
+    expect(reviewed.reviewNotes).toContain(longNotes);
+    expect(reviewed.reviewNotes!.length).toBeGreaterThan(800);
+    expect(reviewed.reviewNotes!.length).toBeLessThanOrEqual(950);
+
+    const reloaded = new TaskStore(dataFile, 50);
+    await reloaded.init();
+    expect(reloaded.getTask(t.id).reviewNotes).toBe(reviewed.reviewNotes);
+  });
+
+  it("DEF-002: rolls back memory and cleans up temp files when persist or checkpoint fails", async () => {
+    const store = new TaskStore(dataFile, 10);
+    await store.init();
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      ids.push((await store.createTask({ ...baseInput, title: `t${i}` })).id);
+    }
+    await store.cancelOrDeleteTask(ids[0]!, false);
+
+    const renameSpy = vi.spyOn(fs, "rename").mockRejectedValueOnce(new Error("ENOSPC simulated"));
+    await expect(store.createTask({ ...baseInput, title: "should-rollback" })).rejects.toThrow("ENOSPC simulated");
+    renameSpy.mockRestore();
+
+    // 内存未被污染，被淘汰候选仍存在，数量仍为 10
+    expect(store.count()).toBe(10);
+    expect(store.getTask(ids[0]!).status).toBe("cancelled");
+
+    // 无孤立 .tmp.* 文件残留
+    const rootFiles = await fs.readdir(tmpDir);
+    expect(rootFiles.some((f) => f.includes(".tmp."))).toBe(false);
+
+    // checkpoint rename 失败也应清理临时文件且不影响内存
+    const cpDir = path.join(tmpDir, "checkpoints");
+    const chmodSpy = vi.spyOn(fs, "chmod").mockRejectedValueOnce(new Error("EPERM simulated"));
+    await expect(store.cancelOrDeleteTask(ids[1]!, true)).rejects.toThrow("EPERM simulated");
+    chmodSpy.mockRestore();
+    expect(store.getTask(ids[1]!).id).toBe(ids[1]);
+    const cpFiles = await fs.readdir(cpDir);
+    expect(cpFiles.some((f) => f.includes(".tmp."))).toBe(false);
+  });
+
+  it("DEF-003: re-checks write lock inside mutex to block queued writes", async () => {
+    const store = new TaskStore(dataFile, 50);
+    await store.init();
+    let releaseFirstWrite!: () => void;
+    const firstWriteEntered = new Promise<void>((resolve) => {
+      const origRename = fs.rename.bind(fs);
+      const spy = vi.spyOn(fs, "rename").mockImplementationOnce(async (src, dest) => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseFirstWrite = r;
+        });
+        spy.mockRestore();
+        return origRename(src, dest);
+      });
+    });
+
+    const p1 = store.createTask({ ...baseInput, title: "first" });
+    await firstWriteEntered;
+    // 在第一个写入仍持有锁时排队第二个写入，随后立即开启熔断
+    const p2 = store.createTask({ ...baseInput, title: "second-should-block" });
+    store.setWriteLocked(true);
+    releaseFirstWrite();
+
+    await expect(p1).resolves.toMatchObject({ title: "first" });
+    await expect(p2).rejects.toMatchObject({ code: "WRITE_LOCKED" });
+    expect(store.count()).toBe(1);
+  });
+
+  it("DEF-004 & DEF-009: enforces state transition guards, clears stale owner, and bounds agentName", async () => {
+    const store = new TaskStore(dataFile, 50);
+    await store.init();
+
+    // draft 不可直接 submitResult
+    const draft = await store.createTask({ ...baseInput, status: "draft" });
+    await expect(store.submitResult({ id: draft.id, agentName: "codex", ...submitBase })).rejects.toMatchObject({
+      code: "INVALID_STATE"
+    });
+
+    // agentName 超长被拒绝（防持久化崩溃）
+    await expect(store.claimTask(draft.id, "a".repeat(65))).rejects.toMatchObject({
+      code: "INVALID_STATE"
+    });
+
+    // in_review 不可无评审认领，也不可无 force 静默覆盖提交
+    const t = await store.createTask(baseInput);
+    await store.claimTask(t.id, "antigravity");
+    await store.submitResult({ id: t.id, agentName: "antigravity", ...submitBase });
+
+    await expect(store.claimTask(t.id, "codex", false)).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await expect(store.claimTask(t.id, "codex", true)).rejects.toMatchObject({ code: "INVALID_STATE" });
+    await expect(
+      store.submitResult({ id: t.id, agentName: "antigravity", ...submitBase, summary: "silent overwrite" })
+    ).rejects.toMatchObject({ code: "INVALID_STATE" });
+    const forced = await store.submitResult({
+      id: t.id,
+      agentName: "antigravity",
+      force: true,
+      ...submitBase,
+      summary: "intentional resubmit"
+    });
+    expect(forced.result?.summary).toBe("intentional resubmit");
+
+    // blocked -> draft 清空 claimedBy / claimedAt
+    await store.reviewTask({ id: t.id, decision: "block", reviewer: "gemini-web", notes: "wait" });
+    expect(store.getTask(t.id).claimedBy).toBe("antigravity");
+    const backToDraft = await store.updateTask({ id: t.id, status: "draft" });
+    expect(backToDraft.status).toBe("draft");
+    expect(backToDraft.claimedBy).toBeNull();
+    expect(backToDraft.claimedAt).toBeNull();
+  });
+
+  it("DEF-006: flush waits for in-flight writes to settle", async () => {
+    const store = new TaskStore(dataFile, 50);
+    await store.init();
+    let persisted = false;
+    const origWrite = fs.writeFile.bind(fs);
+    const spy = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (p, d, opts) => {
+      await new Promise((r) => setTimeout(r, 40));
+      const res = await origWrite(p, d, opts);
+      persisted = true;
+      spy.mockRestore();
+      return res;
+    });
+
+    const createPromise = store.createTask({ ...baseInput, title: "inflight" });
+    await store.flush();
+    expect(persisted).toBe(true);
+    await createPromise;
   });
 });

@@ -5,8 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import type { AppConfig } from "../src/config.js";
+import { loadConfig, type AppConfig } from "../src/config.js";
+import { formatToolError, getServerIcons } from "../src/mcp-server.js";
 import { TaskStore } from "../src/store.js";
+import { z } from "zod";
 
 async function rpcCall(
   url: string,
@@ -655,5 +657,109 @@ describe("P0/P1 guardrails over HTTP (write fuse, 413, 429, healthz, tool groups
     const text: string = list.json.result.content[0].text;
     expect(text.length).toBeLessThanOrEqual(1000);
     expect(text).toContain("[truncated");
+  });
+
+  it("DEF-005: scopes CORS away from /admin and /healthz and blocks Origin/proxy headers on loopback admin", async () => {
+    const baseUrl = await listen(makeConfig(path.join(tmpDir, "tasks.json")));
+
+    const health = await fetch(`${baseUrl}/healthz`, { headers: { Origin: "https://evil.example" } });
+    expect(health.headers.get("access-control-allow-origin")).toBeNull();
+
+    const adminPreflight = await fetch(`${baseUrl}/admin/write-lock`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example", "Access-Control-Request-Method": "POST" }
+    });
+    expect(adminPreflight.headers.get("access-control-allow-origin")).toBeNull();
+
+    for (const extraHeaders of [
+      { Origin: "https://evil.example" },
+      { Forwarded: "for=203.0.113.1" },
+      { "CF-Connecting-IP": "203.0.113.1" },
+      { Via: "1.1 proxy" }
+    ] as Record<string, string>[]) {
+      const res = await fetch(`${baseUrl}/admin/write-lock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...extraHeaders },
+        body: JSON.stringify({ locked: true })
+      });
+      expect(res.status).toBe(403);
+    }
+
+    // MCP 端点仍正常返回 CORS
+    const mcpPreflight = await fetch(`${baseUrl}/mcp/dev`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://gemini.google.com" }
+    });
+    expect(mcpPreflight.status).toBe(204);
+    expect(mcpPreflight.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
+  it("DEF-007: normalizes ZodError, preserves valid JSON envelope on truncation, and validates config/icons", async () => {
+    const baseUrl = await listen(makeConfig(path.join(tmpDir, "tasks.json"), { maxResponseChars: 1000 }));
+
+    // 1) formatToolError 归一化 ZodError
+    const parsed = z.object({ title: z.string().min(1) }).safeParse({ title: "" });
+    expect(parsed.success).toBe(false);
+    const formatted = formatToolError(parsed.error);
+    expect(formatted).toMatch(/^\[ERR:INVALID_INPUT\] title: .+ \| Next: /);
+
+    // 通过 MCP 工具触发 store 层 trim 校验（纯空白绕过 SDK min(1)）
+    const blankTitle = await rpcCall(`${baseUrl}/mcp/gemini`, {
+      jsonrpc: "2.0",
+      id: 30,
+      method: "tools/call",
+      params: {
+        name: "create_task_spec",
+        arguments: { project: "p", title: "   ", objective: "o" }
+      }
+    });
+    expect(blankTitle.json.result.isError).toBe(true);
+    expect(blankTitle.json.result.content[0].text).toMatch(/^\[ERR:INVALID_INPUT\] title: .+ \| Next: /);
+
+    // 2) get_task_brief(format="json") 超长时仍返回合法 JSON 信封
+    const bigTask = await store.createTask({
+      project: "big-json",
+      title: "Big JSON payload test",
+      priority: "P1",
+      status: "ready",
+      objective: "o".repeat(500),
+      targetFiles: Array.from({ length: 10 }, (_, i) => `src/module-${i}.ts`),
+      constraints: ["Minimal diff"],
+      acceptanceCriteria: ["Valid JSON envelope"],
+      contextNotes: "c".repeat(1500),
+      createdBy: "gemini-web"
+    });
+    const brief = await rpcCall(`${baseUrl}/mcp/gemini`, {
+      jsonrpc: "2.0",
+      id: 31,
+      method: "tools/call",
+      params: { name: "get_task_brief", arguments: { id: bigTask.id, format: "json" } }
+    });
+    const rawJson: string = brief.json.result.content[0].text;
+    expect(rawJson.length).toBeLessThanOrEqual(1000);
+    const envelope = JSON.parse(rawJson);
+    expect(envelope.truncated).toBe(true);
+    expect(envelope.id).toBe(bigTask.id);
+    expect(envelope.revision).toBe(bigTask.revision);
+    expect(envelope.status).toBe("ready");
+    expect(typeof envelope.hint).toBe("string");
+    expect(typeof envelope.preview).toBe("string");
+
+    // 3) getServerIcons 与 loadConfig 严格校验 URL 协议与限流上限
+    expect(getServerIcons({ MCP_ICON_URL: "javascript:alert(1)" })).toBeUndefined();
+    expect(getServerIcons({ MCP_ICON_URL: "file:///etc/passwd" })).toBeUndefined();
+    expect(getServerIcons({ MCP_ICON_URL: "https://example.com/icon.png" })).toHaveLength(1);
+
+    expect(() =>
+      loadConfig(path.resolve(process.cwd(), "config/server.config.json"), {
+        MCP_RATE_LIMIT_PER_MIN: "999999"
+      })
+    ).toThrow();
+
+    const badCfgPath = path.join(tmpDir, "bad-config.json");
+    const baseCfg = JSON.parse(await fs.readFile(path.resolve(process.cwd(), "config/server.config.json"), "utf8"));
+    baseCfg.serverIconUrl = "javascript:alert(1)";
+    await fs.writeFile(badCfgPath, JSON.stringify(baseCfg), "utf8");
+    expect(() => loadConfig(badCfgPath, {})).toThrow(/http/);
   });
 });

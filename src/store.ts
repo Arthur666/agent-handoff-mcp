@@ -45,7 +45,7 @@ export const TaskRecordSchema = z.object({
   // 向后兼容：旧版 tasks.json 无该字段时归一化为 null
   claimedAt: z.string().datetime().nullable().default(null),
   result: TaskResultSchema.nullable(),
-  reviewNotes: z.string().max(800).nullable(),
+  reviewNotes: z.string().max(950).nullable(),
   createdAt: z.string().datetime(),
   updatedAt: z.string().datetime()
 });
@@ -241,19 +241,29 @@ export class TaskStore {
     const target = path.join(dir, name);
     const tmpPath = `${target}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
     try {
-      await fs.copyFile(this.filePath, tmpPath);
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      try {
+        await fs.copyFile(this.filePath, tmpPath);
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+        throw err;
+      }
+      await fs.chmod(tmpPath, 0o600);
+      await fs.rename(tmpPath, target);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
       throw err;
     }
-    await fs.chmod(tmpPath, 0o600);
-    await fs.rename(tmpPath, target);
 
     const entries = (await fs.readdir(dir)).filter((f) => CHECKPOINT_FILE_RE.test(f)).sort();
     const excess = entries.length - this.maxCheckpoints;
     for (let i = 0; i < excess; i++) {
       await fs.rm(path.join(dir, entries[i]!), { force: true });
     }
+  }
+
+  /** 等待互斥队列中所有在途读写操作完成，供进程优雅退出时使用 */
+  async flush(): Promise<void> {
+    await this.mutex.run(async () => {});
   }
 
   async init(): Promise<void> {
@@ -264,8 +274,9 @@ export class TaskStore {
         this.tasks = new Map(parsed.tasks.map((t) => [t.id, t]));
       } catch (err: unknown) {
         if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-          this.tasks = new Map();
-          await this.persistLocked();
+          const empty = new Map<string, TaskRecord>();
+          await this.persistLocked(empty);
+          this.tasks = empty;
         } else {
           throw err;
         }
@@ -280,20 +291,25 @@ export class TaskStore {
     }
   }
 
-  private async persistLocked(): Promise<void> {
+  private async persistLocked(nextTasks: Map<string, TaskRecord>): Promise<void> {
     const dir = path.dirname(this.filePath);
     await fs.mkdir(dir, { recursive: true });
     const payload = JSON.stringify(
       {
         schemaVersion: 1,
-        tasks: Array.from(this.tasks.values())
+        tasks: Array.from(nextTasks.values())
       },
       null,
       2
     );
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`;
-    await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-    await fs.rename(tmpPath, this.filePath);
+    try {
+      await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+      await fs.rename(tmpPath, this.filePath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   private generateId(): string {
@@ -313,10 +329,13 @@ export class TaskStore {
     this.ensureWritable();
 
     return this.mutex.run(async () => {
-      if (this.tasks.size >= this.maxTasks) {
-        const needed = this.tasks.size - this.maxTasks + 1;
+      // 锁内再次校验熔断态，避免排队期间熔断生效导致 TOCTOU 穿透
+      this.ensureWritable();
+      const nextTasks = new Map(this.tasks);
+      if (nextTasks.size >= this.maxTasks) {
+        const needed = nextTasks.size - this.maxTasks + 1;
         const candidates = this.autoPruneTerminalTasks
-          ? Array.from(this.tasks.values())
+          ? Array.from(nextTasks.values())
               .filter((t) => TERMINAL_STATUSES.has(t.status))
               .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
               .slice(0, needed)
@@ -328,11 +347,11 @@ export class TaskStore {
           );
         }
         await this.checkpointLocked();
-        for (const t of candidates) this.tasks.delete(t.id);
+        for (const t of candidates) nextTasks.delete(t.id);
       }
       const now = this.nowIso();
       let id = this.generateId();
-      while (this.tasks.has(id)) {
+      while (nextTasks.has(id)) {
         id = this.generateId();
       }
       const record: TaskRecord = {
@@ -355,8 +374,9 @@ export class TaskStore {
         createdAt: now,
         updatedAt: now
       };
-      this.tasks.set(id, record);
-      await this.persistLocked();
+      nextTasks.set(id, record);
+      await this.persistLocked(nextTasks);
+      this.tasks = nextTasks;
       return structuredClone(record);
     });
   }
@@ -367,6 +387,7 @@ export class TaskStore {
     const input = UpdateTaskInputSchema.parse(rawInput);
 
     return this.mutex.run(async () => {
+      this.ensureWritable();
       const task = this.tasks.get(input.id);
       if (!task) {
         throw new TaskStoreError("NOT_FOUND", `Task '${input.id}' not found.`);
@@ -384,11 +405,17 @@ export class TaskStore {
         );
       }
 
+      const nextStatus = input.status ?? task.status;
+      const shouldClearOwner =
+        task.status === "blocked" && (nextStatus === "ready" || nextStatus === "draft");
+
       const updated: TaskRecord = {
         ...task,
         title: input.title ?? task.title,
         priority: input.priority ?? task.priority,
-        status: input.status ?? task.status,
+        status: nextStatus,
+        claimedBy: shouldClearOwner ? null : task.claimedBy,
+        claimedAt: shouldClearOwner ? null : task.claimedAt,
         objective: input.objective ?? task.objective,
         targetFiles: input.targetFiles ?? task.targetFiles,
         constraints: input.constraints ?? task.constraints,
@@ -397,8 +424,10 @@ export class TaskStore {
         revision: task.revision + 1,
         updatedAt: this.nowIso()
       };
-      this.tasks.set(input.id, updated);
-      await this.persistLocked();
+      const nextTasks = new Map(this.tasks);
+      nextTasks.set(input.id, updated);
+      await this.persistLocked(nextTasks);
+      this.tasks = nextTasks;
       return structuredClone(updated);
     });
   }
@@ -441,13 +470,17 @@ export class TaskStore {
     if (!cleanAgent) {
       throw new TaskStoreError("INVALID_STATE", "agentName is required.");
     }
+    if (cleanAgent.length > 64) {
+      throw new TaskStoreError("INVALID_STATE", "agentName must be at most 64 characters.");
+    }
 
     return this.mutex.run(async () => {
+      this.ensureWritable();
       const task = this.tasks.get(id);
       if (!task) {
         throw new TaskStoreError("NOT_FOUND", `Task '${id}' not found.`);
       }
-      if (task.status === "done" || task.status === "cancelled") {
+      if (task.status === "done" || task.status === "cancelled" || task.status === "in_review") {
         throw new TaskStoreError(
           "INVALID_STATE",
           `Task '${id}' is '${task.status}' and cannot be claimed.`
@@ -475,8 +508,10 @@ export class TaskStore {
         revision: task.revision + 1,
         updatedAt: now
       };
-      this.tasks.set(id, updated);
-      await this.persistLocked();
+      const nextTasks = new Map(this.tasks);
+      nextTasks.set(id, updated);
+      await this.persistLocked(nextTasks);
+      this.tasks = nextTasks;
       return structuredClone(updated);
     });
   }
@@ -487,14 +522,21 @@ export class TaskStore {
     const input = SubmitResultInputSchema.parse(rawInput);
 
     return this.mutex.run(async () => {
+      this.ensureWritable();
       const task = this.tasks.get(input.id);
       if (!task) {
         throw new TaskStoreError("NOT_FOUND", `Task '${input.id}' not found.`);
       }
-      if (task.status === "cancelled" || task.status === "done") {
+      if (task.status === "cancelled" || task.status === "done" || task.status === "draft") {
         throw new TaskStoreError(
           "INVALID_STATE",
           `Task '${input.id}' is '${task.status}'; cannot submit result.`
+        );
+      }
+      if (task.status === "in_review" && !input.force) {
+        throw new TaskStoreError(
+          "INVALID_STATE",
+          `Task '${input.id}' is already 'in_review'; pass force=true to overwrite the submitted result.`
         );
       }
       if (input.expectedRevision !== undefined && task.revision !== input.expectedRevision) {
@@ -530,8 +572,10 @@ export class TaskStore {
         revision: task.revision + 1,
         updatedAt: now
       };
-      this.tasks.set(input.id, updated);
-      await this.persistLocked();
+      const nextTasks = new Map(this.tasks);
+      nextTasks.set(input.id, updated);
+      await this.persistLocked(nextTasks);
+      this.tasks = nextTasks;
       return structuredClone(updated);
     });
   }
@@ -542,6 +586,7 @@ export class TaskStore {
     const input = ReviewTaskInputSchema.parse(rawInput);
 
     return this.mutex.run(async () => {
+      this.ensureWritable();
       const task = this.tasks.get(input.id);
       if (!task) {
         throw new TaskStoreError("NOT_FOUND", `Task '${input.id}' not found.`);
@@ -567,19 +612,23 @@ export class TaskStore {
             ? "ready"
             : "blocked";
 
+      const nextReviewNotes = input.notes
+        ? TaskRecordSchema.shape.reviewNotes.parse(`[${input.reviewer} @ ${now}] ${input.notes}`)
+        : task.reviewNotes;
+
       const updated: TaskRecord = {
         ...task,
         status: nextStatus,
         claimedBy: input.decision === "request_changes" ? null : task.claimedBy,
         claimedAt: input.decision === "request_changes" ? null : task.claimedAt,
-        reviewNotes: input.notes
-          ? `[${input.reviewer} @ ${now}] ${input.notes}`
-          : task.reviewNotes,
+        reviewNotes: nextReviewNotes,
         revision: task.revision + 1,
         updatedAt: now
       };
-      this.tasks.set(input.id, updated);
-      await this.persistLocked();
+      const nextTasks = new Map(this.tasks);
+      nextTasks.set(input.id, updated);
+      await this.persistLocked(nextTasks);
+      this.tasks = nextTasks;
       return structuredClone(updated);
     });
   }
@@ -588,14 +637,17 @@ export class TaskStore {
     this.ensureInit();
     this.ensureWritable();
     return this.mutex.run(async () => {
+      this.ensureWritable();
       const task = this.tasks.get(id);
       if (!task) {
         throw new TaskStoreError("NOT_FOUND", `Task '${id}' not found.`);
       }
+      const nextTasks = new Map(this.tasks);
       if (permanent) {
         await this.checkpointLocked();
-        this.tasks.delete(id);
-        await this.persistLocked();
+        nextTasks.delete(id);
+        await this.persistLocked(nextTasks);
+        this.tasks = nextTasks;
         return { action: "deleted", id };
       }
       const updated: TaskRecord = {
@@ -604,8 +656,9 @@ export class TaskStore {
         revision: task.revision + 1,
         updatedAt: this.nowIso()
       };
-      this.tasks.set(id, updated);
-      await this.persistLocked();
+      nextTasks.set(id, updated);
+      await this.persistLocked(nextTasks);
+      this.tasks = nextTasks;
       return { action: "cancelled", id };
     });
   }

@@ -31,9 +31,32 @@ async function main() {
     }
   });
 
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[mcp] Received ${signal}, shutting down...`);
-    server.close(() => process.exit(0));
+    const forceTimer = setTimeout(() => {
+      console.error("[mcp] Forced exit after shutdown timeout.");
+      process.exit(1);
+    }, 5000);
+    forceTimer.unref();
+
+    server.closeIdleConnections?.();
+    server.close(async (err) => {
+      if (err) {
+        console.error("[mcp] Error closing HTTP server:", err);
+      }
+      try {
+        await store.flush();
+      } catch (flushErr) {
+        console.error("[mcp] Error flushing task store:", flushErr);
+        clearTimeout(forceTimer);
+        process.exit(1);
+      }
+      clearTimeout(forceTimer);
+      process.exit(err ? 1 : 0);
+    });
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));

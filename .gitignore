@@ -5,6 +5,10 @@ data/
 .env.*
 !.env.example
 .ai-handoff/
+/scripts/
+/docs/local/
+__pycache__/
+*.pyc
 *.log
 .DS_Store
 Thumbs.db

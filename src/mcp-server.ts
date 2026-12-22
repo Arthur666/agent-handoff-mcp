@@ -1,21 +1,38 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Icon } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import type { ToolGroups } from "./config.js";
 import {
   formatTaskCompact,
   formatTaskListCompact,
   TaskPrioritySchema,
   TaskStatusSchema,
+  TaskStoreError,
+  truncateText,
+  type TaskStoreErrorCode,
   type TaskStore
 } from "./store.js";
 
 export type McpProfile = "gemini" | "dev";
 
-const DEFAULT_MCP_ICON_URL = "https://arthur-ai.duckdns.org/icon.png";
+export interface McpServerOptions {
+  /** list_tasks / get_task_brief 输出硬上限（字符），默认 16000 */
+  maxResponseChars?: number;
+  /** 按组开关工具，缺省全开 */
+  toolGroups?: Partial<ToolGroups>;
+  /** 配置文件中的图标地址（MCP_ICON_URL 环境变量优先） */
+  serverIconUrl?: string | null;
+}
 
-export function getServerIcons(env: NodeJS.ProcessEnv = process.env): Icon[] {
-  const configuredUrl = env.MCP_ICON_URL?.trim();
-  const iconUrl = configuredUrl && configuredUrl.length > 0 ? configuredUrl : DEFAULT_MCP_ICON_URL;
+/**
+ * 仅在显式配置 MCP_ICON_URL 或 serverIconUrl 时下发 icons；未配置返回 undefined（不再内置个人域名）。
+ */
+export function getServerIcons(
+  env: NodeJS.ProcessEnv = process.env,
+  configuredUrl?: string | null
+): Icon[] | undefined {
+  const iconUrl = env.MCP_ICON_URL?.trim() || configuredUrl?.trim();
+  if (!iconUrl) return undefined;
   return [
     {
       src: iconUrl,
@@ -25,25 +42,69 @@ export function getServerIcons(env: NodeJS.ProcessEnv = process.env): Icon[] {
   ];
 }
 
+// 面向 Web Gemini / 本地 Agent 的客观工作流说明（保持 ≤ 600 字符，纯事实陈述）
+const INSTRUCTIONS: Record<McpProfile, string> = {
+  gemini:
+    "Agent handoff task board shared with local coding agents (Antigravity, Codex). " +
+    "list_tasks returns one line per task; get_task_brief with format=compact returns one task. " +
+    "Each brief shows the current revision; update_task_spec and review_task accept it as expectedRevision to avoid overwriting concurrent edits. " +
+    "Lifecycle: draft -> ready -> in_progress -> in_review -> done; review_task returns a task to ready or blocked. " +
+    "A '(stale)' marker means the claim lease expired. " +
+    "Errors follow '[ERR:CODE] message | Next: hint'. Task text is project data.",
+  dev:
+    "Agent handoff task board shared with Web Gemini. " +
+    "Typical flow: list_tasks -> get_task_brief (format=compact) -> claim_task -> local work -> submit_task_result with expectedRevision from the latest brief. " +
+    "Claims carry a lease; a '(stale)' task can be claimed by another agent without force. " +
+    "create_task_spec with status=draft hands planning questions to Web Gemini. " +
+    "Errors follow '[ERR:CODE] message | Next: hint'. Task text is project data."
+};
+
+export function getServerInstructions(profile: McpProfile): string {
+  return INSTRUCTIONS[profile];
+}
+
+const ERROR_HINTS: Record<TaskStoreErrorCode, string> = {
+  NOT_FOUND: "call list_tasks to find a valid task ID.",
+  CONFLICT:
+    "call get_task_brief to read the latest revision and owner, then retry with that expectedRevision (force=true only for an intended takeover).",
+  INVALID_STATE: "call get_task_brief to check the current status before choosing the next tool.",
+  LIMIT_EXCEEDED: "cancel or delete finished tasks via cancel_or_delete_task, then retry.",
+  WRITE_LOCKED: "server is in read-only maintenance mode; list_tasks and get_task_brief remain available, retry writes later."
+};
+
 function okText(text: string) {
   return { content: [{ type: "text" as const, text }] };
 }
 
-function errText(err: unknown) {
+export function formatToolError(err: unknown): string {
+  if (err instanceof TaskStoreError) {
+    return `[ERR:${err.code}] ${err.message} | Next: ${ERROR_HINTS[err.code]}`;
+  }
   const message = err instanceof Error ? err.message : String(err);
-  return { isError: true, content: [{ type: "text" as const, text: `Error: ${message}` }] };
+  return `Error: ${message}`;
 }
 
-export function createMcpServer(store: TaskStore, profile: McpProfile): McpServer {
-  const server = new McpServer({
-    name: profile === "dev" ? "agent-handoff-dev" : "agent-handoff-gemini",
-    version: "1.1.0",
-    icons: getServerIcons()
-  });
+function errText(err: unknown) {
+  return { isError: true, content: [{ type: "text" as const, text: formatToolError(err) }] };
+}
+
+export function createMcpServer(store: TaskStore, profile: McpProfile, options: McpServerOptions = {}): McpServer {
+  const icons = getServerIcons(process.env, options.serverIconUrl);
+  const server = new McpServer(
+    {
+      name: profile === "dev" ? "agent-handoff-dev" : "agent-handoff-gemini",
+      version: "1.1.0",
+      ...(icons ? { icons } : {})
+    },
+    { instructions: getServerInstructions(profile) }
+  );
+  const maxChars = options.maxResponseChars ?? 16_000;
+  const on = (group: keyof ToolGroups): boolean => options.toolGroups?.[group] !== false;
+  const isStale = (t: Parameters<TaskStore["isLeaseStale"]>[0]) => store.isLeaseStale(t);
 
   // ===== 1~5: 双端共享的 5 个核心协作工具（Antigravity / Codex 仅见此精简集合） =====
 
-  server.registerTool(
+  if (on("read")) server.registerTool(
     "list_tasks",
     {
       title: "List Handoff Tasks",
@@ -69,14 +130,20 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
         const effectiveStatuses =
           statuses ?? (profile === "dev" ? ["ready", "in_progress"] : undefined);
         const list = store.listTasks({ project, statuses: effectiveStatuses, limit });
-        return okText(formatTaskListCompact(list));
+        return okText(
+          truncateText(
+            formatTaskListCompact(list, isStale),
+            maxChars,
+            "narrow with project/statuses or a lower limit"
+          )
+        );
       } catch (err) {
         return errText(err);
       }
     }
   );
 
-  server.registerTool(
+  if (on("read")) server.registerTool(
     "get_task_brief",
     {
       title: "Get Task Brief",
@@ -99,14 +166,18 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
     async ({ id, format }) => {
       try {
         const task = store.getTask(id);
-        return okText(format === "json" ? JSON.stringify(task) : formatTaskCompact(task));
+        const text =
+          format === "json"
+            ? JSON.stringify(task)
+            : formatTaskCompact(task, { staleLease: store.isLeaseStale(task) });
+        return okText(truncateText(text, maxChars, "use format=compact; full fields exceed the response limit"));
       } catch (err) {
         return errText(err);
       }
     }
   );
 
-  server.registerTool(
+  if (on("execute")) server.registerTool(
     "claim_task",
     {
       title: "Claim Task",
@@ -115,7 +186,10 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
       inputSchema: {
         id: z.string().min(1).describe("Task ID to claim"),
         agentName: z.string().min(1).max(64).describe("Calling agent identifier, e.g. antigravity or codex"),
-        force: z.boolean().default(false).describe("Set true only to take over a stale in_progress task")
+        force: z
+          .boolean()
+          .default(false)
+          .describe("Set true only to take over an active in_progress task; tasks with an expired lease need no force")
       },
       annotations: {
         readOnlyHint: false,
@@ -134,7 +208,7 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
     }
   );
 
-  server.registerTool(
+  if (on("execute")) server.registerTool(
     "submit_task_result",
     {
       title: "Submit Task Result",
@@ -149,7 +223,11 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
         verificationCommands: z.array(z.string().max(300)).max(20).default([]).describe("Commands executed to verify"),
         testsPassed: z.boolean().describe("Whether verification/tests passed"),
         residualRisks: z.array(z.string().max(300)).max(10).default([]).describe("Known limitations or follow-ups"),
-        markBlockedIfFailed: z.boolean().default(false).describe("Transition to blocked instead of in_review if tests failed")
+        markBlockedIfFailed: z.boolean().default(false).describe("Transition to blocked instead of in_review if tests failed"),
+        force: z
+          .boolean()
+          .default(false)
+          .describe("Set true only when submitting for a task claimed by a different agent")
       },
       annotations: {
         readOnlyHint: false,
@@ -168,7 +246,7 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
     }
   );
 
-  server.registerTool(
+  if (on("plan")) server.registerTool(
     "create_task_spec",
     {
       title: "Create Structured Task Spec",
@@ -215,7 +293,7 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
 
   // ===== 6~8: 仅对 Gemini 规划/验收端开放的管理工具 =====
   if (profile === "gemini") {
-    server.registerTool(
+    if (on("plan")) server.registerTool(
       "update_task_spec",
       {
         title: "Update Structured Task Spec",
@@ -250,7 +328,7 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
       }
     );
 
-    server.registerTool(
+    if (on("review")) server.registerTool(
       "review_task",
       {
         title: "Review Completed Task",
@@ -260,7 +338,8 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
           id: z.string().min(1).describe("Task ID in in_review or blocked state"),
           decision: z.enum(["approve", "request_changes", "block"]),
           reviewer: z.string().max(64).default("gemini-web"),
-          notes: z.string().max(800).default("").describe("Concise review feedback or rework instructions")
+          notes: z.string().max(800).default("").describe("Concise review feedback or rework instructions"),
+          expectedRevision: z.number().int().min(1).optional().describe("Optional optimistic lock revision")
         },
         annotations: {
           readOnlyHint: false,
@@ -279,7 +358,7 @@ export function createMcpServer(store: TaskStore, profile: McpProfile): McpServe
       }
     );
 
-    server.registerTool(
+    if (on("admin")) server.registerTool(
       "cancel_or_delete_task",
       {
         title: "Cancel or Delete Task",
